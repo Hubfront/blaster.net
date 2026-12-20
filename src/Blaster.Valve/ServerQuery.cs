@@ -58,8 +58,8 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
         byte[] response = _socket.Recv();
 
-        // Check if we got a challenge response
-        if (response.Length > 4 && response[4] == ValveConstants.S2C_CHALLENGE)
+        // Check if we got a challenge response (allow up to 3 rechallenges for edge DDoS filters)
+        for (int attempt = 0; attempt < 3 && response.Length >= 9 && response[4] == ValveConstants.S2C_CHALLENGE; attempt++)
         {
             // Re-send with challenge
             var challengePacket = new PacketBuilder();
@@ -272,6 +272,11 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     {
         byte[] data = QueryRulesInternal();
 
+        if (data.Length < 4)
+        {
+            throw new ServerQueryException("Rules response too short");
+        }
+
         // Check packet header type
         int header = BitConverter.ToInt32(data, 0);
 
@@ -286,21 +291,18 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
     private byte[] QueryRulesInternal()
     {
         // Try to get a successful challenge, with up to 3 rechallenges
-        byte[] data = QueryRulesWithChallenge();
-
         for (int i = 0; i < 3; i++)
         {
             try
             {
-                return data;
+                return QueryRulesWithChallenge();
             }
             catch (ServerQueryException ex) when (ex.Message == "confused challenge")
             {
-                data = QueryRulesWithChallenge();
             }
         }
 
-        return data;
+        return QueryRulesWithChallenge();
     }
 
     private byte[] QueryRulesWithChallenge()
@@ -315,50 +317,66 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         _socket.Send(query);
         byte[] data = _socket.Recv();
 
-        // Sanity check the header
-        int header = BitConverter.ToInt32(data, 0);
-        if (header == -2)
+        // Allow up to 3 challenge rounds (e.g. stateless edge DDoS filter + srcds challenge)
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            return data; // Immediate rules reply
+            if (data.Length < 4)
+            {
+                throw new ServerQueryException("Rules response too short");
+            }
+
+            // Sanity check the header
+            int header = BitConverter.ToInt32(data, 0);
+            if (header == -2)
+            {
+                return data; // Immediate multi-packet rules reply
+            }
+
+            if (header != -1)
+            {
+                throw new ServerQueryException($"Bad packet header: {header}");
+            }
+
+            if (data.Length < 5)
+            {
+                throw new ServerQueryException("Rules response too short");
+            }
+
+            // Check for challenge byte
+            switch (data[4])
+            {
+                case ValveConstants.S2A_RULES:
+                    // Immediate rules response
+                    return data;
+                case ValveConstants.S2A_INFO_SOURCE:
+                case ValveConstants.S2A_INFO_GOLDSRC:
+                case ValveConstants.S2A_PLAYER:
+                    // Wrong reply type - retry
+                    throw new ServerQueryException("confused challenge");
+                case ValveConstants.S2C_CHALLENGE:
+                    if (data.Length < 9)
+                    {
+                        throw new ServerQueryException("Challenge response too short");
+                    }
+                    // Ok, continue with challenge
+                    break;
+                default:
+                    throw new ServerQueryException($"Bad challenge response: {data[4]}");
+            }
+
+            // Send rules query with challenge
+            var challengeReply = new byte[]
+            {
+                0xff, 0xff, 0xff, 0xff,
+                ValveConstants.A2S_RULES,
+                data[5], data[6], data[7], data[8]
+            };
+
+            _socket.Send(challengeReply);
+            data = _socket.Recv();
         }
 
-        if (header != -1)
-        {
-            throw new ServerQueryException($"Bad packet header: {header}");
-        }
-
-        if (data.Length < 5)
-        {
-            throw new ServerQueryException("Rules response too short");
-        }
-
-        // Check for challenge byte
-        switch (data[4])
-        {
-            case ValveConstants.S2A_RULES:
-                // Immediate rules response
-                return data;
-            case ValveConstants.S2A_INFO_SOURCE:
-            case ValveConstants.S2A_PLAYER:
-                // Wrong reply type - retry
-                throw new ServerQueryException("confused challenge");
-            case ValveConstants.S2C_CHALLENGE:
-                // Ok, continue with challenge
-                break;
-            default:
-                throw new ServerQueryException($"Bad challenge response: {data[4]}");
-        }
-
-        // Send rules query with challenge
-        var challengeReply = new byte[]
-        {
-            0xff, 0xff, 0xff, 0xff,
-            ValveConstants.A2S_RULES,
-            data[5], data[6], data[7], data[8]
-        };
-
-        _socket.Send(challengeReply);
-        return _socket.Recv();
+        return data;
     }
 
     private Dictionary<string, string> ProcessMultiPacketRules(byte[] data)
@@ -369,11 +387,6 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
 
     private (byte[], bool) WaitForMultiPacketReply(byte[] data)
     {
-        if (_cachedInfo == null)
-        {
-            throw new ServerQueryException("Must query A2S_INFO first");
-        }
-
         var header = DecodeMultiPacketHeader(_cachedInfo, data);
         var packets = new MultiPacketHeader?[header.TotalPackets];
         int received = 0;
@@ -416,7 +429,7 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
         return (payload, packets[0]?.Compressed ?? false);
     }
 
-    private static MultiPacketHeader DecodeMultiPacketHeader(ServerInfo info, byte[] data)
+    private static MultiPacketHeader DecodeMultiPacketHeader(ServerInfo? info, byte[] data)
     {
         var reader = new PacketReader(data);
         int header = reader.ReadInt32();
@@ -431,7 +444,7 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
             SequenceId = reader.ReadUInt32()
         };
 
-        switch (info.DetermineGameEngine())
+        switch (info?.DetermineGameEngine() ?? GameEngine.Source)
         {
             case GameEngine.Goldsrc:
                 byte pkt = reader.ReadUInt8();
@@ -443,7 +456,7 @@ public class ServerQuerier(string hostAndPort, TimeSpan timeout) : IDisposable
                 multiHeader.Compressed = (multiHeader.SequenceId & 0x80000000) != 0;
                 multiHeader.TotalPackets = reader.ReadUInt8();
                 multiHeader.PacketNumber = reader.ReadUInt8();
-                if (!info.IsPreOrangeBox())
+                if (info == null || !info.IsPreOrangeBox())
                 {
                     multiHeader.PacketSize = reader.ReadUInt16();
                 }
