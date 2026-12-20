@@ -152,6 +152,8 @@ public class ServerInfo
     /// </summary>
     public bool IsPreOrangeBox()
     {
-        return Ext == null || Protocol <= 7;
+        // Left 4 Dead (500) natively reports Protocol 7, and modded L4D2 (550) servers
+        // with A2S query-cache extensions can also report Protocol 7 while using 12-byte split headers.
+        return Ext == null || (Protocol <= 7 && (uint)Ext.AppId != 500 && (uint)Ext.AppId != 550);
     }
 }
